@@ -36,12 +36,24 @@ def http_json(url: str, method: str = "GET", body: dict[str, Any] | None = None,
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = Request(url, data=data, method=method, headers=headers)
-    try:
-        with urlopen(req, context=SSL_CTX, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except HTTPError as exc:
-        txt = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} {url}: {txt[:300]}") from exc
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            with urlopen(req, context=SSL_CTX, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            txt = exc.read().decode("utf-8", errors="replace")
+            if exc.code in (429, 502, 503, 504) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                last_err = RuntimeError(f"HTTP {exc.code} {url}: {txt[:300]}")
+                continue
+            raise RuntimeError(f"HTTP {exc.code} {url}: {txt[:300]}") from exc
+        except Exception as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+    raise RuntimeError(f"Request failed {url}: {last_err}")
 
 
 def nyse_regular_open() -> bool:
@@ -59,6 +71,17 @@ def fetch_bars(symbol: str) -> list[float]:
     closes = d["chart"]["result"][0]["indicators"]["quote"][0].get("close") or []
     return [float(c) for c in closes if c is not None and c > 0]
 
+
+
+
+def projected_mppm_gamma10(start_equity: float, equity: float, days_per_year: float = 252.0) -> float:
+    """Compute annualized single-split MPPM(gamma=10) for US equities (252 trading days/yr)."""
+    if start_equity <= 0 or equity <= 0:
+        return -100.0
+    r = equity / start_equity - 1.0
+    if 1.0 + r <= 0.0:
+        return -100.0
+    return (days_per_year / -9.0) * math.log((1.0 + r) ** -9.0)
 
 def ema(xs: list[float], span: int) -> float:
     k = 2.0 / (span + 1.0)
@@ -150,7 +173,8 @@ def step(api_key: str, commit8: str, st: dict[str, Any], state_path: Path) -> No
         log(f"FLATTENED reason={'eod' if end_flatten else 'lock'} pnl={pnl:+.2f}")
         return
 
-    log(f"tick seq={st['seq']} eq={equity:.2f} pnl={pnl:+.2f} peak={peak_pnl:+.2f} cash={cash:.2f} pos={list(positions.keys())}")
+    mppm = projected_mppm_gamma10(float(st["start_equity"]), equity)
+    log(f"tick seq={st['seq']} eq={equity:.2f} pnl={pnl:+.2f} peak={peak_pnl:+.2f} mppm10={mppm:+.4f} cash={cash:.2f} pos={list(positions.keys())}")
     if st.get("locked_out") or end_flatten:
         return
 
